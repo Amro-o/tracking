@@ -1981,18 +1981,27 @@ function arTeacherCount(n) {
 // ── بطاقة الصورة (@napi-rs/canvas + خط Tajawal من حزمة npm) ──
 // الخط يأتي من حزمة @expo-google-fonts/tajawal (لا حاجة لرفع ملفات خطوط).
 // إن لم تتوفر الحزمة أو المكتبة يعمل التذكير بالنص فقط دون أي خطأ.
-let _canvasLib = null, _cardReady = false;
+let _canvasLib = null, _cardReady = false, _cardReason = '';
 try {
   _canvasLib = require('@napi-rs/canvas');
   const fontDir = path.dirname(require.resolve('@expo-google-fonts/tajawal/package.json'));
-  const reg = (dir, file, name) => !!_canvasLib.GlobalFonts.registerFromPath(path.join(fontDir, dir, file), name);
-  _cardReady = [
-    reg('400Regular',  'Tajawal_400Regular.ttf',  'TjR'),
-    reg('700Bold',     'Tajawal_700Bold.ttf',     'TjB'),
-    reg('800ExtraBold','Tajawal_800ExtraBold.ttf','TjX'),
-  ].every(Boolean);
-  if (!_cardReady) console.warn('[tg-reminder] تعذّر تحميل خطوط Tajawal — سيُرسَل التذكير نصاً فقط');
+  const files = [
+    ['400Regular',  'Tajawal_400Regular.ttf',  'TjR'],
+    ['700Bold',     'Tajawal_700Bold.ttf',     'TjB'],
+    ['800ExtraBold','Tajawal_800ExtraBold.ttf','TjX'],
+  ].map(([d, f, n]) => [path.join(fontDir, d, f), n]);
+  const missingFile = files.find(([p]) => !fs.existsSync(p));
+  if (missingFile) throw new Error('ملف الخط غير موجود: ' + missingFile[0]);
+  // نسخ المكتبة تختلف في قيمة الإرجاع (boolean / FontKey / undefined) فلا نعتمد عليها
+  files.forEach(([p, n]) => _canvasLib.GlobalFonts.registerFromPath(p, n));
+  const GF = _canvasLib.GlobalFonts;
+  _cardReady = typeof GF.has === 'function'
+    ? files.every(([, n]) => GF.has(n))
+    : (Array.isArray(GF.families) ? files.every(([, n]) => GF.families.some(f => f.family === n)) : true);
+  if (_cardReady) console.log('[tg-reminder] ✓ image card ready');
+  else { _cardReason = 'تعذّر تسجيل خطوط Tajawal'; console.warn('[tg-reminder] ' + _cardReason + ' — سيُرسَل التذكير نصاً فقط'); }
 } catch(e) {
+  _cardReason = 'الحزم غير مثبتة: ' + e.message.split('\n')[0];
   console.warn('[tg-reminder] @napi-rs/canvas أو @expo-google-fonts/tajawal غير مثبتة — سيُرسَل التذكير نصاً فقط. للتثبيت: npm install @napi-rs/canvas @expo-google-fonts/tajawal');
 }
 
@@ -2142,17 +2151,17 @@ async function sendToAdmins(botToken, recipients, msg, opts = {}) {
   let png = null;
   if (opts.image && _cardReady && msg.card) {
     try { png = renderReminderCard(msg.card); }
-    catch(e) { console.warn('[tg-reminder] card render failed, sending text:', e.message); }
+    catch(e) { _cardReason = 'فشل رسم الصورة: ' + e.message; console.warn('[tg-reminder] card render failed, sending text:', e.message); }
   }
   let fileId = null;   // بعد أول رفع نعيد استخدام الصورة بدل رفعها لكل مستلم
   const results = [];
   for (const r of recipients) {
-    let res = null;
+    let res = null, photoError = null;
     if (png) {
       res = await sendWithButtonFallback(
         m => telegramSendPhoto(botToken, r.chatId, fileId || png, prefix + msg.caption, m), msg.button);
       if (res.ok) fileId = fileId || res.result?.photo?.slice(-1)[0]?.file_id || null;
-      else console.warn('[tg-reminder] photo failed, falling back to text:', res.description);
+      else { photoError = res.description || 'فشل إرسال الصورة'; console.warn('[tg-reminder] photo failed, falling back to text:', photoError); }
     }
     if (!res || !res.ok) {
       res = await sendWithButtonFallback(m => telegramApi(botToken, 'sendMessage', {
@@ -2162,6 +2171,7 @@ async function sendToAdmins(botToken, recipients, msg, opts = {}) {
     }
     results.push({
       name: r.name, chatId: r.chatId, ok: !!res.ok,
+      via: png && !photoError && res.ok ? 'photo' : 'text', photoError,
       error: res.ok ? null : tgErrorText(res),
       // أخطاء 4xx (عدا 429) دائمة — لا فائدة من إعادة المحاولة
       retry: !res.ok && !(res.error_code >= 400 && res.error_code < 500 && res.error_code !== 429),
@@ -2316,7 +2326,13 @@ app.post('/api/telegram/reminder/test', async (req, res) => {
 
   const msg     = buildTeacherReminder(db, nowDate());
   const results = await sendToAdmins(botToken, recipients, msg, { image: useImage, prefix: '🧪 <b>رسالة تجريبية</b>\n\n' });
-  res.json({ ok:true, results: results.map(({ name, chatId, ok, error }) => ({ name, chatId, ok, error })) });
+  res.json({
+    ok:true,
+    imageRequested: useImage,
+    imageAvailable: _cardReady,
+    imageNote: useImage && !_cardReady ? ('الصورة غير متاحة على الخادم — ' + (_cardReason || 'سبب غير معروف')) : null,
+    results: results.map(({ name, chatId, ok, error, via, photoError }) => ({ name, chatId, ok, error, via, photoError })),
+  });
 });
 
 // من راسل البوت مؤخراً؟ — لإضافة المدراء دون البحث عن Chat ID يدوياً
