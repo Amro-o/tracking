@@ -1390,6 +1390,56 @@
             </ol>
           </details>
         </div>
+        <!-- تذكير المدراء بحضور المعلمين -->
+        <div class="card form-card mt-md" id="tgReminderCard">
+          <h3 class="section-title"><span class="ui-ic ic-amber" style="vertical-align:middle;margin-inline-end:6px"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg></span> تذكير المدراء بحضور المعلمين</h3>
+          <p class="section-desc">يرسل البوت رسالة تذكير لكل مدير في الأوقات المحددة. يستخدم نفس <strong>Bot Token</strong> المكتوب في الأعلى. لا تُرسَل في أيام الإجازات المسجَّلة.</p>
+
+          <div class="form-group">
+            <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" id="tgRemEnabled" style="width:18px;height:18px;min-height:0;padding:0;flex:0 0 auto;appearance:auto;-webkit-appearance:checkbox;accent-color:var(--primary);margin:0" /> تفعيل التذكير التلقائي</label>
+          </div>
+
+          <div class="form-group">
+            <label>أوقات التذكير <span id="tgRemTz" style="font-size:11px;color:var(--text2)"></span></label>
+            <div id="tgRemTimes" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center"></div>
+            <button type="button" class="btn-secondary" style="font-size:12px;padding:5px 12px;margin-top:8px" onclick="tgRemAddTime()">+ إضافة وقت</button>
+          </div>
+
+          <div class="form-group">
+            <label>أيام التذكير</label>
+            <div style="display:flex;flex-wrap:wrap;gap:14px;font-size:13px">
+              <label style="display:inline-flex;align-items:center;gap:5px;margin:0;cursor:pointer"><input type="checkbox" class="tg-rem-day" value="6" style="width:18px;height:18px;min-height:0;padding:0;flex:0 0 auto;appearance:auto;-webkit-appearance:checkbox;accent-color:var(--primary);margin:0" /> السبت</label>
+              <label style="display:inline-flex;align-items:center;gap:5px;margin:0;cursor:pointer"><input type="checkbox" class="tg-rem-day" value="0" style="width:18px;height:18px;min-height:0;padding:0;flex:0 0 auto;appearance:auto;-webkit-appearance:checkbox;accent-color:var(--primary);margin:0" /> الأحد</label>
+              <label style="display:inline-flex;align-items:center;gap:5px;margin:0;cursor:pointer"><input type="checkbox" class="tg-rem-day" value="1" style="width:18px;height:18px;min-height:0;padding:0;flex:0 0 auto;appearance:auto;-webkit-appearance:checkbox;accent-color:var(--primary);margin:0" /> الاثنين</label>
+              <label style="display:inline-flex;align-items:center;gap:5px;margin:0;cursor:pointer"><input type="checkbox" class="tg-rem-day" value="2" style="width:18px;height:18px;min-height:0;padding:0;flex:0 0 auto;appearance:auto;-webkit-appearance:checkbox;accent-color:var(--primary);margin:0" /> الثلاثاء</label>
+              <label style="display:inline-flex;align-items:center;gap:5px;margin:0;cursor:pointer"><input type="checkbox" class="tg-rem-day" value="3" style="width:18px;height:18px;min-height:0;padding:0;flex:0 0 auto;appearance:auto;-webkit-appearance:checkbox;accent-color:var(--primary);margin:0" /> الأربعاء</label>
+              <label style="display:inline-flex;align-items:center;gap:5px;margin:0;cursor:pointer"><input type="checkbox" class="tg-rem-day" value="4" style="width:18px;height:18px;min-height:0;padding:0;flex:0 0 auto;appearance:auto;-webkit-appearance:checkbox;accent-color:var(--primary);margin:0" /> الخميس</label>
+              <label style="display:inline-flex;align-items:center;gap:5px;margin:0;cursor:pointer"><input type="checkbox" class="tg-rem-day" value="5" style="width:18px;height:18px;min-height:0;padding:0;flex:0 0 auto;appearance:auto;-webkit-appearance:checkbox;accent-color:var(--primary);margin:0" /> الجمعة</label>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" id="tgRemOnlyMissing" style="width:18px;height:18px;min-height:0;padding:0;flex:0 0 auto;appearance:auto;-webkit-appearance:checkbox;accent-color:var(--primary);margin:0" /> أرسل فقط إذا بقي معلم لم يُسجَّل حضوره</label>
+          </div>
+
+          <div class="form-group">
+            <label>المدراء المستلمون</label>
+            <div id="tgRemRecipients"></div>
+            <div class="btn-row" style="margin-top:8px">
+              <button type="button" class="btn-secondary" style="font-size:12px;padding:5px 12px" onclick="tgRemAddRecipient()">+ إضافة مدير</button>
+              <button type="button" class="btn-secondary" style="font-size:12px;padding:5px 12px" onclick="tgRemFindChats()">🔍 البحث عمّن راسل البوت</button>
+            </div>
+            <div id="tgRemFound" style="margin-top:8px"></div>
+            <p class="section-desc" style="margin-top:8px">على كل مدير أن يفتح البوت ويضغط <strong>Start</strong> أولاً، ثم اضغط «البحث» وأضفه من القائمة.</p>
+          </div>
+
+          <div class="btn-row">
+            <button class="btn-primary" id="tgRemSaveBtn" onclick="tgRemSave()">حفظ التذكير</button>
+            <button class="btn-secondary" id="tgRemTestBtn" onclick="tgRemTest()">حفظ وإرسال رسالة تجريبية</button>
+          </div>
+          <p id="tgRemStatus" class="status-msg" style="white-space:pre-line"></p>
+          <p id="tgRemLastRun" class="section-desc" style="white-space:pre-line;margin-bottom:0"></p>
+        </div>
       </div><!-- /syncTab-telegram -->
 
       <!-- ▸ إعادة الضبط -->
