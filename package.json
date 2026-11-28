@@ -10,8 +10,8 @@
     "setup": "npm install && node server.js"
   },
   "dependencies": {
-    "@napi-rs/canvas": "^0.1.65",
-"@expo-google-fonts/tajawal": "^0.2.3",
+    "@napi-rs/canvas": "^1.2.1",
+"@expo-google-fonts/cairo": "^0.4.2",
     "@sparticuz/chromium": "^127.0.0",
     "@supabase/supabase-js": "^2.49.4",
     "@umalqura/core": "^0.0.7",
