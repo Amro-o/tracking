@@ -1946,38 +1946,61 @@ function getReminderConfig(db) {
   };
 }
 
+// صيغة العدد والمعدود: معلم واحد / معلمَين / 3 معلمين / 11 معلمًا / 100 معلم
+function arTeacherCount(n) {
+  if (n === 1) return 'معلم واحد';
+  if (n === 2) return 'معلمَين';
+  const r = n % 100;
+  return `${n} ${r >= 3 && r <= 10 ? 'معلمين' : r >= 11 ? 'معلمًا' : 'معلم'}`;
+}
+
 function buildTeacherReminder(db, today) {
   const checkedIn = new Set(db.teacherLog.filter(l => l.date === today && l.checkIn).map(l => l.teacherId));
   const missing   = db.teachers.filter(t => !checkedIn.has(t.id));
   const total     = db.teachers.length;
   const dayName   = dayNameAr(today + 'T12:00:00');
 
-  const lines = ['🔔 تذكير بتسجيل حضور المعلمين'];
-  if (db.settings.schoolName) lines.push(db.settings.schoolName);
-  lines.push(`📅 ${dayName}، ${formatHijri(today)}`, '');
+  const lines = [
+    '📖 حلقات مجمع الخير.',
+    '🔔 تذكير بتسجيل حضور العاملين بمجمع الخير.',
+    `📅 ${dayName}، ${formatHijri(today)}.`,
+  ];
 
   if (!total) {
     lines.push('لا يوجد معلمون مسجَّلون في النظام بعد.');
   } else if (!missing.length) {
     lines.push(`✅ تم تسجيل حضور جميع المعلمين (${total}).`);
   } else {
-    lines.push(`لم يُسجَّل حضور ${missing.length} من ${total}:`);
+    lines.push(`🚨 نود التنبيه إلى أنه لم يُسجَّل حضور ${arTeacherCount(missing.length)} من أصل ${total}.`);
     missing.slice(0, TG_MAX_NAMES).forEach(t => lines.push(`• ${t.name || 'بدون اسم'}`));
     if (missing.length > TG_MAX_NAMES) lines.push(`… و${missing.length - TG_MAX_NAMES} آخرين`);
+    lines.push('🌹 نأمل المبادرة إلى تسجيل الحضور.');
   }
 
-  // RENDER_EXTERNAL_URL يضبطه Render تلقائياً — ويمكن استخدام APP_URL على أي استضافة أخرى
-  const appUrl = (process.env.APP_URL || process.env.RENDER_EXTERNAL_URL || '').replace(/\/+$/, '');
-  if (appUrl && missing.length) lines.push('', `🔗 ${appUrl}/?page=checkin`);
+  return { text: lines.join('\n'), button: missing.length ? checkinButton() : null, missing: missing.length, total };
+}
 
-  return { text: lines.join('\n'), missing: missing.length, total };
+// زر أسفل الرسالة يفتح صفحة حضور المعلمين
+// RENDER_EXTERNAL_URL يضبطه Render تلقائياً — ويمكن استخدام APP_URL على أي استضافة أخرى
+function checkinButton() {
+  let base = (process.env.APP_URL || process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '');
+  if (!base) return null;
+  if (!/^https?:\/\//i.test(base)) base = 'https://' + base;
+  return { text: '📋 تسجيل الحضور', url: `${base}/?page=checkin` };
 }
 
 // يرسل نفس الرسالة لكل مستلم على حدة — فشل أحدهم لا يمنع البقية
-async function sendToAdmins(botToken, recipients, text) {
+async function sendToAdmins(botToken, recipients, text, button) {
   const results = [];
   for (const r of recipients) {
-    const res = await telegramApi(botToken, 'sendMessage', { chat_id: r.chatId, text });
+    const payload = { chat_id: r.chatId, text };
+    if (button) payload.reply_markup = { inline_keyboard: [[button]] };
+    let res = await telegramApi(botToken, 'sendMessage', payload);
+    // إن رفض Telegram رابط الزر (مثل localhost) نرسل الرسالة بدونه بدل ضياع التذكير
+    if (!res.ok && button && /url.*invalid|invalid.*url|wrong http url/i.test(res.description || '')) {
+      console.warn('[tg-reminder] button URL rejected:', button.url);
+      res = await telegramApi(botToken, 'sendMessage', { chat_id: r.chatId, text });
+    }
     results.push({
       name: r.name, chatId: r.chatId, ok: !!res.ok,
       error: res.ok ? null : tgErrorText(res),
@@ -2028,7 +2051,7 @@ async function teacherReminderTick() {
 
     const delivered = state.delivered[slot] || [];
     const pending   = recipients.filter(r => !delivered.includes(r.chatId));
-    const results   = await sendToAdmins(botToken, pending, msg.text);
+    const results   = await sendToAdmins(botToken, pending, msg.text, msg.button);
 
     results.filter(r => !r.retry).forEach(r => delivered.push(r.chatId));
     state.delivered[slot] = delivered;
@@ -2127,7 +2150,7 @@ app.post('/api/telegram/reminder/test', async (_, res) => {
   if (!recipients.length) return res.json({ ok:false, error:'أضف مديراً واحداً مفعّلاً على الأقل ثم احفظ' });
 
   const msg     = buildTeacherReminder(db, nowDate());
-  const results = await sendToAdmins(botToken, recipients, '🧪 رسالة تجريبية\n\n' + msg.text);
+  const results = await sendToAdmins(botToken, recipients, '🧪 رسالة تجريبية\n\n' + msg.text, msg.button);
   res.json({ ok:true, results: results.map(({ name, chatId, ok, error }) => ({ name, chatId, ok, error })) });
 });
 
