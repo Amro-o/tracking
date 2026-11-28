@@ -20,6 +20,7 @@ async function initSyncPage() {
     if (tgChat) tgChat.value = s.telegramChatId   || '';
   }
   syncShowTab('network');
+  tgRemLoad(); // بدون await حتى لا يتأخر عرض التبويبات
 }
 
 function syncShowTab(tab) {
@@ -28,6 +29,177 @@ function syncShowTab(tab) {
   document.querySelectorAll('#page-sync .wa-tab-panel').forEach(p => p.classList.add('hidden'));
   const el = document.getElementById('syncTab-' + tab);
   if (el) el.classList.remove('hidden');
+}
+
+// ══════════════════════════════════════════════════════════
+//  تذكير المدراء بحضور المعلمين عبر Telegram
+// ══════════════════════════════════════════════════════════
+let _tgRemLoaded = false; // يمنع حفظ نموذج فارغ فوق الإعدادات إن فشل التحميل
+
+function _tgRemStatus(text, color = 'var(--text2)') {
+  const el = document.getElementById('tgRemStatus');
+  if (el) { el.textContent = text; el.style.color = color; }
+}
+
+async function tgRemLoad() {
+  _tgRemLoaded = false;
+  const c = await apiFetch('/telegram/reminder');
+  if (!c || !Array.isArray(c.times)) return _tgRemStatus('تعذّر تحميل إعدادات التذكير', 'var(--error)');
+
+  document.getElementById('tgRemEnabled').checked     = c.enabled;
+  document.getElementById('tgRemOnlyMissing').checked = c.onlyIfMissing;
+  document.getElementById('tgRemTz').textContent      = `(بتوقيت ${c.timezone} — الساعة الآن ${c.serverTime})`;
+  document.querySelectorAll('.tg-rem-day').forEach(cb => cb.checked = c.days.includes(+cb.value));
+
+  document.getElementById('tgRemTimes').innerHTML = '';
+  c.times.forEach(tgRemAddTime);
+
+  document.getElementById('tgRemRecipients').innerHTML = '';
+  c.recipients.forEach(tgRemAddRecipient);
+  if (!c.recipients.length) tgRemAddRecipient();
+
+  document.getElementById('tgRemFound').innerHTML = '';
+  _tgRemStatus('');
+
+  const last = c.lastRun;
+  document.getElementById('tgRemLastRun').textContent = last
+    ? [`آخر تذكير: ${formatDateDisplay(last.date)} الساعة ${last.time} — وصل إلى ${last.sent}`,
+       ...last.failed.map(f => `⚠️ ${f.name}: ${f.error}`)].join('\n')
+    : '';
+  _tgRemLoaded = true;
+}
+
+function tgRemAddTime(value) {
+  const wrap = document.createElement('div');
+  wrap.style.cssText = 'display:flex;align-items:center;gap:4px';
+  const input = document.createElement('input');
+  input.type = 'time';
+  input.className = 'tg-rem-time';
+  input.value = typeof value === 'string' ? value : '16:00';
+  input.style.width = '130px';
+  const del = _tgRemDeleteButton(() => wrap.remove());
+  wrap.append(input, del);
+  document.getElementById('tgRemTimes').appendChild(wrap);
+}
+
+function _tgRemDeleteButton(onClick) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'btn-secondary';
+  b.style.cssText = 'padding:5px 10px;color:var(--error);flex:0 0 auto';
+  b.textContent = '✕';
+  b.title = 'حذف';
+  b.onclick = onClick;
+  return b;
+}
+
+// تُبنى العناصر عبر DOM (وليس innerHTML) لأن أسماء Telegram يكتبها أي شخص
+function tgRemAddRecipient(r = {}) {
+  const row = document.createElement('div');
+  row.className = 'tg-rem-row';
+  row.style.cssText = 'display:flex;align-items:center;gap:8px;margin-bottom:8px';
+
+  const active = document.createElement('input');
+  active.type = 'checkbox';
+  active.className = 'tg-rem-active';
+  active.checked = r.active !== false;
+  active.title = 'مفعّل';
+  active.style.cssText = 'width:18px;height:18px;min-height:0;padding:0;flex:0 0 auto;appearance:auto;-webkit-appearance:checkbox;accent-color:var(--primary);margin:0';
+
+  const name = document.createElement('input');
+  name.type = 'text';
+  name.className = 'tg-rem-name';
+  name.placeholder = 'اسم المدير';
+  name.value = r.name || '';
+  name.style.cssText = 'flex:1;min-width:0';
+
+  const chat = document.createElement('input');
+  chat.type = 'text';
+  chat.className = 'tg-rem-chat';
+  chat.placeholder = 'Chat ID';
+  chat.dir = 'ltr';
+  chat.value = r.chatId || '';
+  chat.style.cssText = 'flex:1;min-width:0;font-family:var(--mono);font-size:12px';
+
+  row.append(active, name, chat, _tgRemDeleteButton(() => row.remove()));
+  document.getElementById('tgRemRecipients').appendChild(row);
+}
+
+function _tgRemRows() {
+  return [...document.querySelectorAll('.tg-rem-row')];
+}
+
+async function tgRemFindChats() {
+  const box = document.getElementById('tgRemFound');
+  box.textContent = 'جارٍ البحث…';
+  const res = await apiFetch('/telegram/recent-chats', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ botToken: document.getElementById('settTgBotToken').value.trim() }),
+  });
+  if (!res?.ok) { box.textContent = '⚠️ ' + (res?.error || 'تعذّر الاتصال بالخادم'); return; }
+
+  const added = new Set(_tgRemRows().map(r => r.querySelector('.tg-rem-chat').value.trim()));
+  const fresh = res.chats.filter(c => !added.has(c.chatId));
+  box.innerHTML = '';
+  if (!fresh.length) {
+    box.textContent = 'لا توجد محادثات جديدة. اطلب من المدير إرسال /start للبوت ثم أعد البحث.';
+    return;
+  }
+  fresh.forEach(c => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'btn-secondary';
+    b.style.cssText = 'font-size:12px;padding:5px 12px;margin:0 0 6px 6px';
+    b.textContent = `+ ${c.isGroup ? '👥 ' : ''}${c.name}${c.username ? ' (@' + c.username + ')' : ''}`;
+    b.onclick = () => {
+      // املأ الصف الفارغ إن وُجد
+      _tgRemRows()
+        .filter(r => !r.querySelector('.tg-rem-name').value.trim() && !r.querySelector('.tg-rem-chat').value.trim())
+        .forEach(r => r.remove());
+      tgRemAddRecipient({ name: c.name, chatId: c.chatId });
+      b.remove();
+    };
+    box.appendChild(b);
+  });
+}
+
+async function tgRemSave() {
+  if (!_tgRemLoaded) { _tgRemStatus('أعد فتح الصفحة — لم تُحمَّل الإعدادات بعد', 'var(--error)'); return false; }
+  const body = {
+    botToken:      document.getElementById('settTgBotToken').value.trim(),
+    enabled:       document.getElementById('tgRemEnabled').checked,
+    onlyIfMissing: document.getElementById('tgRemOnlyMissing').checked,
+    times:         [...document.querySelectorAll('.tg-rem-time')].map(i => i.value).filter(Boolean),
+    days:          [...document.querySelectorAll('.tg-rem-day:checked')].map(i => +i.value),
+    recipients:    _tgRemRows().map(r => ({
+      active: r.querySelector('.tg-rem-active').checked,
+      name:   r.querySelector('.tg-rem-name').value.trim(),
+      chatId: r.querySelector('.tg-rem-chat').value.trim(),
+    })),
+  };
+  const res = await apiFetch('/telegram/reminder', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  if (!res?.ok) { _tgRemStatus('⚠️ ' + (res?.error || 'تعذّر الاتصال بالخادم'), 'var(--error)'); return false; }
+  _tgRemStatus('✓ تم حفظ إعدادات التذكير', 'var(--success)');
+  return true;
+}
+
+async function tgRemTest() {
+  const btn = document.getElementById('tgRemTestBtn');
+  btn.disabled = true;
+  try {
+    if (!(await tgRemSave())) return;
+    _tgRemStatus('جارٍ الإرسال…');
+    const res = await apiFetch('/telegram/reminder/test', { method: 'POST' });
+    if (!res?.ok) return _tgRemStatus('⚠️ ' + (res?.error || 'تعذّر الاتصال بالخادم'), 'var(--error)');
+    const allOk = res.results.every(r => r.ok);
+    _tgRemStatus(
+      res.results.map(r => r.ok ? `✓ ${r.name || r.chatId}: وصلت` : `✕ ${r.name || r.chatId}: ${r.error}`).join('\n'),
+      allOk ? 'var(--success)' : 'var(--error)');
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 async function checkExeStatus() {
