@@ -1985,13 +1985,18 @@ let _canvasLib = null, _cardReady = false, _cardReason = '';
 try {
   _canvasLib = require('@napi-rs/canvas');
   const fontDir = path.dirname(require.resolve('@expo-google-fonts/tajawal/package.json'));
+  // تختلف بنية الحزمة بين الإصدارات (ملفات مباشرة أو داخل مجلدات) فنبحث في الشكلين
+  const findFont = (folder, file) =>
+    [path.join(fontDir, file), path.join(fontDir, folder, file)].find(p => fs.existsSync(p));
   const files = [
     ['400Regular',  'Tajawal_400Regular.ttf',  'TjR'],
     ['700Bold',     'Tajawal_700Bold.ttf',     'TjB'],
     ['800ExtraBold','Tajawal_800ExtraBold.ttf','TjX'],
-  ].map(([d, f, n]) => [path.join(fontDir, d, f), n]);
-  const missingFile = files.find(([p]) => !fs.existsSync(p));
-  if (missingFile) throw new Error('ملف الخط غير موجود: ' + missingFile[0]);
+  ].map(([d, f, n]) => {
+    const p = findFont(d, f);
+    if (!p) throw new Error('ملف الخط غير موجود في الحزمة: ' + f);
+    return [p, n];
+  });
   // نسخ المكتبة تختلف في قيمة الإرجاع (boolean / FontKey / undefined) فلا نعتمد عليها
   files.forEach(([p, n]) => _canvasLib.GlobalFonts.registerFromPath(p, n));
   const GF = _canvasLib.GlobalFonts;
@@ -2002,7 +2007,8 @@ try {
   else { _cardReason = 'تعذّر تسجيل خطوط Tajawal'; console.warn('[tg-reminder] ' + _cardReason + ' — سيُرسَل التذكير نصاً فقط'); }
 } catch(e) {
   _cardReason = 'الحزم غير مثبتة: ' + e.message.split('\n')[0];
-  console.warn('[tg-reminder] @napi-rs/canvas أو @expo-google-fonts/tajawal غير مثبتة — سيُرسَل التذكير نصاً فقط. للتثبيت: npm install @napi-rs/canvas @expo-google-fonts/tajawal');
+  console.warn('[tg-reminder] تعذّر تحميل الصورة — سيُرسَل التذكير نصاً فقط. السبب:', e.message.split('\n')[0]);
+  console.warn('[tg-reminder] للتثبيت: npm install @napi-rs/canvas @expo-google-fonts/tajawal');
 }
 
 function renderReminderCard({ title, dayName, hijri, total, missingNames, maxNames = 12 }) {
