@@ -48,6 +48,10 @@ async function tgRemLoad() {
 
   document.getElementById('tgRemEnabled').checked     = c.enabled;
   document.getElementById('tgRemOnlyMissing').checked = c.onlyIfMissing;
+  const img = document.getElementById('tgRemImage');
+  if (img) img.checked = c.image !== false;
+  const style = document.getElementById('tgRemCardStyle');
+  if (style) style.value = c.cardStyle || 'dark-green';
   document.getElementById('tgRemTz').textContent      = `(بتوقيت ${c.timezone} — الساعة الآن ${c.serverTime})`;
   document.querySelectorAll('.tg-rem-day').forEach(cb => cb.checked = c.days.includes(+cb.value));
 
@@ -169,6 +173,13 @@ async function tgRemSave() {
     botToken:      document.getElementById('settTgBotToken').value.trim(),
     enabled:       document.getElementById('tgRemEnabled').checked,
     onlyIfMissing: document.getElementById('tgRemOnlyMissing').checked,
+    image:         document.getElementById('tgRemImage')?.checked,
+    cardStyle:     document.getElementById('tgRemCardStyle')?.value,
+    // لون الصورة ووضعها = ما يظهر في الموقع الآن
+    theme: {
+      accent: document.documentElement.getAttribute('data-accent') || 'navy',
+      mode:   document.documentElement.getAttribute('data-theme')  || 'light',
+    },
     times:         [...document.querySelectorAll('.tg-rem-time')].map(i => i.value).filter(Boolean),
     days:          [...document.querySelectorAll('.tg-rem-day:checked')].map(i => +i.value),
     recipients:    _tgRemRows().map(r => ({
@@ -194,9 +205,9 @@ async function tgRemTest() {
     const res = await apiFetch('/telegram/reminder/test', { method: 'POST' });
     if (!res?.ok) return _tgRemStatus('⚠️ ' + (res?.error || 'تعذّر الاتصال بالخادم'), 'var(--error)');
     const allOk = res.results.every(r => r.ok);
-    _tgRemStatus(
-      res.results.map(r => r.ok ? `✓ ${r.name || r.chatId}: وصلت` : `✕ ${r.name || r.chatId}: ${r.error}`).join('\n'),
-      allOk ? 'var(--success)' : 'var(--error)');
+    const lines = res.results.map(r => r.ok ? `✓ ${r.name || r.chatId}: وصلت` : `✕ ${r.name || r.chatId}: ${r.error}`);
+    if (res.warning) lines.push('⚠️ ' + res.warning);
+    _tgRemStatus(lines.join('\n'), allOk && !res.warning ? 'var(--success)' : 'var(--error)');
   } finally {
     btn.disabled = false;
   }
