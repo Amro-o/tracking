@@ -74,7 +74,14 @@ const DEFAULT_DB = {
     calendarType: 'hijri',
     checkinToken: null,
     autoCheckoutEnabled: false,
-    autoCheckoutTime: '16:00'
+    autoCheckoutTime: '16:00',
+    teacherReminder: {
+      enabled: false,
+      times: ['16:00'],
+      days: [0,1,2,3,4,6],   // 0=الأحد … 6=السبت (الجمعة مستثناة افتراضياً)
+      onlyIfMissing: true,
+      recipients: []         // [{ name, chatId, active }]
+    }
   }
 };
 
@@ -1883,6 +1890,269 @@ function startAutoCheckoutScheduler() {
   }, 60 * 1000);
 }
 
+
+// ════════════════════════════════════════════════════════
+//  تذكير المدراء بتسجيل حضور المعلمين عبر Telegram
+//  - يستخدم نفس Bot Token الخاص بالنسخ الاحتياطي
+//  - قائمة المستلمين منفصلة عن telegramChatId (حتى لا تصل النسخ الاحتياطية للجميع)
+//  - حالة الإرسال تُحفظ في db.tgReminderState لمنع تكرار الرسالة بعد إعادة التشغيل
+// ════════════════════════════════════════════════════════
+const TG_GRACE_MINUTES = 60;   // إن كان الخادم متوقفاً وقت التذكير يُرسَل خلال هذه المهلة
+const TG_MAX_NAMES     = 40;   // حد أقصى للأسماء داخل الرسالة (حد Telegram ‏4096 حرفاً)
+const TG_TIME_RE       = /^([01]\d|2[0-3]):[0-5]\d$/;
+const TG_CHAT_ID_RE    = /^(-?\d{4,20}|@[A-Za-z]\w{3,31})$/;
+
+function telegramApi(botToken, method, payload = {}) {
+  return new Promise(resolve => {
+    const body = Buffer.from(JSON.stringify(payload), 'utf8');
+    const request = https.request({
+      hostname: 'api.telegram.org',
+      path: `/bot${botToken}/${method}`,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Content-Length': body.length },
+    }, response => {
+      const chunks = [];
+      response.on('data', c => chunks.push(c));
+      response.on('end', () => {
+        try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+        catch(e) { resolve({ ok:false, error_code: response.statusCode, description:'استجابة غير متوقعة من Telegram' }); }
+      });
+    });
+    request.setTimeout(15000, () => request.destroy(new Error('انتهت مهلة الاتصال بـ Telegram')));
+    request.on('error', e => resolve({ ok:false, error_code: 0, description: e.message }));
+    request.write(body);
+    request.end();
+  });
+}
+
+// ترجمة أشهر أخطاء Telegram إلى رسالة مفهومة
+function tgErrorText(r) {
+  const d = r.description || '';
+  if (r.error_code === 401 || r.error_code === 404) return 'Bot Token غير صحيح';
+  if (/chat not found/i.test(d))      return 'المحادثة غير موجودة — تأكد من الرقم وأن المدير ضغط Start في البوت';
+  if (/bot was blocked/i.test(d))     return 'المدير حظر البوت';
+  if (/can't initiate/i.test(d))      return 'يجب أن يفتح المدير البوت ويضغط Start أولاً';
+  return d || 'فشل الإرسال';
+}
+
+function getReminderConfig(db) {
+  const c = db.settings.teacherReminder || {};
+  return {
+    enabled:       !!c.enabled,
+    times:         Array.isArray(c.times)      ? c.times      : ['16:00'],
+    days:          Array.isArray(c.days)       ? c.days       : [0,1,2,3,4,6],
+    onlyIfMissing: c.onlyIfMissing !== false,
+    recipients:    Array.isArray(c.recipients) ? c.recipients : [],
+  };
+}
+
+function buildTeacherReminder(db, today) {
+  const checkedIn = new Set(db.teacherLog.filter(l => l.date === today && l.checkIn).map(l => l.teacherId));
+  const missing   = db.teachers.filter(t => !checkedIn.has(t.id));
+  const total     = db.teachers.length;
+  const dayName   = dayNameAr(today + 'T12:00:00');
+
+  const lines = ['🔔 تذكير بتسجيل حضور المعلمين'];
+  if (db.settings.schoolName) lines.push(db.settings.schoolName);
+  lines.push(`📅 ${dayName}، ${formatHijri(today)}`, '');
+
+  if (!total) {
+    lines.push('لا يوجد معلمون مسجَّلون في النظام بعد.');
+  } else if (!missing.length) {
+    lines.push(`✅ تم تسجيل حضور جميع المعلمين (${total}).`);
+  } else {
+    lines.push(`لم يُسجَّل حضور ${missing.length} من ${total}:`);
+    missing.slice(0, TG_MAX_NAMES).forEach(t => lines.push(`• ${t.name || 'بدون اسم'}`));
+    if (missing.length > TG_MAX_NAMES) lines.push(`… و${missing.length - TG_MAX_NAMES} آخرين`);
+  }
+
+  // RENDER_EXTERNAL_URL يضبطه Render تلقائياً — ويمكن استخدام APP_URL على أي استضافة أخرى
+  const appUrl = (process.env.APP_URL || process.env.RENDER_EXTERNAL_URL || '').replace(/\/+$/, '');
+  if (appUrl && missing.length) lines.push('', `🔗 ${appUrl}/?page=checkin`);
+
+  return { text: lines.join('\n'), missing: missing.length, total };
+}
+
+// يرسل نفس الرسالة لكل مستلم على حدة — فشل أحدهم لا يمنع البقية
+async function sendToAdmins(botToken, recipients, text) {
+  const results = [];
+  for (const r of recipients) {
+    const res = await telegramApi(botToken, 'sendMessage', { chat_id: r.chatId, text });
+    results.push({
+      name: r.name, chatId: r.chatId, ok: !!res.ok,
+      error: res.ok ? null : tgErrorText(res),
+      // أخطاء 4xx (عدا 429) دائمة — لا فائدة من إعادة المحاولة
+      retry: !res.ok && !(res.error_code >= 400 && res.error_code < 500 && res.error_code !== 429),
+    });
+  }
+  return results;
+}
+
+const _toMins = hhmm => { const [h,m] = hhmm.split(':').map(Number); return h*60 + m; };
+
+let _tgReminderBusy = false;
+async function teacherReminderTick() {
+  if (_tgReminderBusy) return;
+  _tgReminderBusy = true;
+  try {
+    const db  = readDB();
+    const cfg = getReminderConfig(db);
+    const botToken   = db.settings.telegramBotToken;
+    const recipients = cfg.recipients.filter(r => r.active !== false);
+    if (!cfg.enabled || !botToken || !recipients.length) return;
+
+    const today = nowDate();
+    if (!cfg.days.includes(new Date(today + 'T00:00:00Z').getUTCDay())) return;
+    if (db.holidays.some(h => h.date === today)) return;
+
+    const now   = _toMins(nowTime()) % 1440;
+    const state = db.tgReminderState?.date === today
+      ? db.tgReminderState
+      : { date: today, done: [], delivered: {}, lastRun: db.tgReminderState?.lastRun };
+
+    const due = cfg.times
+      .filter(t => !state.done.includes(t) && now >= _toMins(t) && now - _toMins(t) <= TG_GRACE_MINUTES)
+      .sort();
+    if (!due.length) return;
+
+    // إن تراكم أكثر من موعد (بعد توقف الخادم) تُرسَل رسالة واحدة فقط
+    const slot = due[due.length - 1];
+    state.done.push(...due.slice(0, -1));
+
+    const msg = buildTeacherReminder(db, today);
+    if (cfg.onlyIfMissing && msg.missing === 0) {
+      state.done.push(slot);
+      writeKey('tgReminderState', state);
+      return;
+    }
+
+    const delivered = state.delivered[slot] || [];
+    const pending   = recipients.filter(r => !delivered.includes(r.chatId));
+    const results   = await sendToAdmins(botToken, pending, msg.text);
+
+    results.filter(r => !r.retry).forEach(r => delivered.push(r.chatId));
+    state.delivered[slot] = delivered;
+    if (!results.some(r => r.retry)) state.done.push(slot); // وإلا تُعاد المحاولة في الدقيقة التالية
+
+    // عند إعادة المحاولة لنفس الموعد نُبقي حصيلة المحاولات السابقة
+    const prev = state.lastRun?.date === today && state.lastRun?.slot === slot ? state.lastRun : null;
+    const tried = new Set(results.map(r => r.chatId));
+    state.lastRun = {
+      date: today, time: nowTime(), slot,
+      sent: (prev?.sent || 0) + results.filter(r => r.ok).length,
+      failed: [
+        ...(prev?.failed || []).filter(f => !tried.has(f.chatId)),
+        ...results.filter(r => !r.ok).map(r => ({ chatId: r.chatId, name: r.name || r.chatId, error: r.error })),
+      ],
+    };
+    writeKey('tgReminderState', state);
+    console.log(`[tg-reminder] ${slot}: sent ${state.lastRun.sent}, failed ${state.lastRun.failed.length}`);
+  } catch (e) {
+    console.error('[tg-reminder] error:', e.message);
+  } finally {
+    _tgReminderBusy = false;
+  }
+}
+
+function startTeacherReminderScheduler() {
+  teacherReminderTick();
+  setInterval(teacherReminderTick, 60 * 1000);
+}
+
+app.get('/api/telegram/reminder', (_, res) => {
+  const db = readDB();
+  res.json({
+    ...getReminderConfig(db),
+    botToken: db.settings.telegramBotToken || '',
+    timezone: _TZ,
+    serverTime: nowTime(),
+    lastRun: db.tgReminderState?.lastRun || null,
+  });
+});
+
+app.put('/api/telegram/reminder', (req, res) => {
+  const { enabled, times, days, onlyIfMissing, recipients, botToken } = req.body || {};
+  const fail  = error => res.json({ ok:false, error });
+  const token = String(botToken || '').trim();
+
+  if (!Array.isArray(times) || !Array.isArray(days) || !Array.isArray(recipients)) return fail('بيانات ناقصة');
+  if (times.some(t => !TG_TIME_RE.test(t)))  return fail('صيغة الوقت غير صحيحة');
+  if (token && !/^\d+:[\w-]+$/.test(token)) return fail('صيغة Bot Token غير صحيحة');
+
+  const clean = [];
+  for (const r of recipients) {
+    const chatId = String(r?.chatId || '').trim();
+    const name   = String(r?.name || '').trim().slice(0, 60);
+    if (!chatId && !name) continue; // صف فارغ
+    if (!TG_CHAT_ID_RE.test(chatId)) return fail(`Chat ID غير صحيح${name ? ' للمدير: ' + name : ''}`);
+    if (!clean.some(x => x.chatId === chatId)) clean.push({ name, chatId, active: r.active !== false });
+  }
+  const cleanTimes = [...new Set(times)].sort();
+  const cleanDays  = [...new Set(days.map(Number))].filter(d => Number.isInteger(d) && d >= 0 && d <= 6);
+
+  if (enabled) {
+    if (!token && !readDB().settings.telegramBotToken) return fail('أدخل Bot Token أولاً');
+    if (!clean.some(r => r.active))  return fail('أضف مديراً واحداً مفعّلاً على الأقل');
+    if (!cleanTimes.length)          return fail('أضف وقتاً واحداً على الأقل');
+    if (!cleanDays.length)           return fail('اختر يوماً واحداً على الأقل');
+  }
+
+  const db      = readDB();
+  const old     = getReminderConfig(db);
+  const today   = nowDate();
+  const now     = _toMins(nowTime()) % 1440;
+  const state   = db.tgReminderState?.date === today ? db.tgReminderState : { date: today, done: [], delivered: {}, lastRun: db.tgReminderState?.lastRun };
+  // موعد أُضيف الآن (أو فُعِّل التذكير الآن) ووقته قد فات اليوم: لا يُرسَل فوراً بل ابتداءً من الغد
+  cleanTimes
+    .filter(t => (!old.enabled || !old.times.includes(t)) && _toMins(t) < now && !state.done.includes(t))
+    .forEach(t => state.done.push(t));
+
+  saveDB(d => {
+    if (token) d.settings.telegramBotToken = token;
+    d.settings.teacherReminder = {
+      enabled: !!enabled, times: cleanTimes, days: cleanDays,
+      onlyIfMissing: onlyIfMissing !== false, recipients: clean,
+    };
+    d.tgReminderState = state;
+  });
+  res.json({ ok:true });
+});
+
+// إرسال تجريبي فوري — للمستلمين المحفوظين فقط
+app.post('/api/telegram/reminder/test', async (_, res) => {
+  const db = readDB();
+  const botToken   = db.settings.telegramBotToken;
+  const recipients = getReminderConfig(db).recipients.filter(r => r.active !== false);
+  if (!botToken)          return res.json({ ok:false, error:'أدخل Bot Token أولاً' });
+  if (!recipients.length) return res.json({ ok:false, error:'أضف مديراً واحداً مفعّلاً على الأقل ثم احفظ' });
+
+  const msg     = buildTeacherReminder(db, nowDate());
+  const results = await sendToAdmins(botToken, recipients, '🧪 رسالة تجريبية\n\n' + msg.text);
+  res.json({ ok:true, results: results.map(({ name, chatId, ok, error }) => ({ name, chatId, ok, error })) });
+});
+
+// من راسل البوت مؤخراً؟ — لإضافة المدراء دون البحث عن Chat ID يدوياً
+app.post('/api/telegram/recent-chats', async (req, res) => {
+  const botToken = String(req.body?.botToken || '').trim() || readDB().settings.telegramBotToken;
+  if (!botToken)                      return res.json({ ok:false, error:'أدخل Bot Token أولاً' });
+  if (!/^\d+:[\w-]+$/.test(botToken)) return res.json({ ok:false, error:'صيغة Bot Token غير صحيحة' });
+
+  const r = await telegramApi(botToken, 'getUpdates', { limit: 100, offset: -100 });
+  if (!r.ok) return res.json({ ok:false, error: tgErrorText(r) });
+
+  const chats = new Map();
+  for (const u of r.result || []) {
+    const chat = (u.message || u.my_chat_member)?.chat;
+    if (!chat) continue;
+    chats.set(String(chat.id), {
+      chatId: String(chat.id),
+      name: chat.title || [chat.first_name, chat.last_name].filter(Boolean).join(' ') || chat.username || String(chat.id),
+      username: chat.username || '',
+      isGroup: chat.type !== 'private',
+    });
+  }
+  res.json({ ok:true, chats: [...chats.values()] });
+});
 
 // ════════════════════════════════════════════════════════
 //  6. الإجازات
@@ -5581,6 +5851,7 @@ _initCache()
       console.log(`╚══════════════════════════════════════════╝\n`);
     });
     startAutoCheckoutScheduler();
+    startTeacherReminderScheduler();
   })
   .catch(e => {
     console.error('[FATAL] فشل الاتصال بـ Supabase — تحقق من SUPABASE_URL و SUPABASE_KEY:', e.message);
