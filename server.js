@@ -80,8 +80,10 @@ const DEFAULT_DB = {
       times: ['16:00'],
       days: [0,1,2,3,4,6],   // 0=الأحد … 6=السبت (الجمعة مستثناة افتراضياً)
       onlyIfMissing: true,
-      sendImage: true,       // إرسال بطاقة صورة مع التذكير (يمكن إيقافها)
-      recipients: []         // [{ name, chatId, active }]
+      recipients: [],        // [{ name, chatId, active }]
+      image: true,           // إرسال صورة مصممة مع الرسالة
+      cardStyle: 'dark-green',  // 'dark-green' أو 'site' (مثل ألوان الموقع)
+      theme: { accent: 'navy', mode: 'light' }   // يُحفظ من ألوان الموقع في المتصفح
     }
   }
 };
@@ -1902,8 +1904,14 @@ const TG_GRACE_MINUTES = 60;   // إن كان الخادم متوقفاً وقت
 const TG_MAX_NAMES     = 40;   // حد أقصى للأسماء داخل الرسالة (حد Telegram ‏4096 حرفاً)
 const TG_TIME_RE       = /^([01]\d|2[0-3]):[0-5]\d$/;
 const TG_CHAT_ID_RE    = /^(-?\d{4,20}|@[A-Za-z]\w{3,31})$/;
+const TG_CAPTION_MAX   = 1024; // حد Telegram للنص المرفق مع الصورة
+const TG_TEXT_MAX      = 4096;
+const TG_ACCENTS       = ['navy','teal','emerald','rose','amber','slate','purple','cyan','orange','indigo'];
+const TG_TITLE         = 'حلقات مجمع الخير';
+const TG_SUBTITLE      = 'تذكير بتسجيل حضور العاملين بمجمع الخير';
+const TG_CLOSING       = 'نأمل المبادرة إلى تسجيل الحضور';
 
-function _tgRequest(botToken, method, body, contentType) {
+function telegramRequest(botToken, method, body, contentType, timeout) {
   return new Promise(resolve => {
     const request = https.request({
       hostname: 'api.telegram.org',
@@ -1918,7 +1926,7 @@ function _tgRequest(botToken, method, body, contentType) {
         catch(e) { resolve({ ok:false, error_code: response.statusCode, description:'استجابة غير متوقعة من Telegram' }); }
       });
     });
-    request.setTimeout(20000, () => request.destroy(new Error('انتهت مهلة الاتصال بـ Telegram')));
+    request.setTimeout(timeout, () => request.destroy(new Error('انتهت مهلة الاتصال بـ Telegram')));
     request.on('error', e => resolve({ ok:false, error_code: 0, description: e.message }));
     request.write(body);
     request.end();
@@ -1926,26 +1934,19 @@ function _tgRequest(botToken, method, body, contentType) {
 }
 
 function telegramApi(botToken, method, payload = {}) {
-  return _tgRequest(botToken, method, Buffer.from(JSON.stringify(payload), 'utf8'), 'application/json');
+  return telegramRequest(botToken, method, Buffer.from(JSON.stringify(payload), 'utf8'), 'application/json', 15000);
 }
 
-// إرسال صورة: photo إمّا Buffer (رفع) أو file_id (إعادة استخدام صورة مرفوعة سابقاً)
-function telegramSendPhoto(botToken, chatId, photo, caption, replyMarkup) {
-  if (typeof photo === 'string') {
-    const p = { chat_id: chatId, photo, caption, parse_mode: 'HTML' };
-    if (replyMarkup) p.reply_markup = replyMarkup;
-    return telegramApi(botToken, 'sendPhoto', p);
-  }
-  const boundary = '----TgCard' + Math.random().toString(36).slice(2);
-  const field = (n, v) => Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${n}"\r\n\r\n${v}\r\n`, 'utf8');
-  const parts = [field('chat_id', chatId), field('caption', caption), field('parse_mode', 'HTML')];
-  if (replyMarkup) parts.push(field('reply_markup', JSON.stringify(replyMarkup)));
+// رفع صورة (multipart/form-data)
+function telegramUpload(botToken, method, fields, fileField, buffer) {
+  const boundary = '----tg' + Date.now().toString(16) + Math.random().toString(16).slice(2);
+  const parts = Object.entries(fields).map(([k, v]) => Buffer.from(
+    `--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${typeof v === 'object' ? JSON.stringify(v) : v}\r\n`, 'utf8'));
   parts.push(
-    Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="photo"; filename="attendance.png"\r\nContent-Type: image/png\r\n\r\n`, 'utf8'),
-    photo,
-    Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8')
-  );
-  return _tgRequest(botToken, 'sendPhoto', Buffer.concat(parts), `multipart/form-data; boundary=${boundary}`);
+    Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${fileField}"; filename="reminder.png"\r\nContent-Type: image/png\r\n\r\n`),
+    buffer,
+    Buffer.from(`\r\n--${boundary}--\r\n`));
+  return telegramRequest(botToken, method, Buffer.concat(parts), `multipart/form-data; boundary=${boundary}`, 30000);
 }
 
 // ترجمة أشهر أخطاء Telegram إلى رسالة مفهومة
@@ -1958,6 +1959,15 @@ function tgErrorText(r) {
   return d || 'فشل الإرسال';
 }
 
+function cleanTheme(t) {
+  return {
+    accent: TG_ACCENTS.includes(t?.accent) ? t.accent : 'navy',
+    mode:   t?.mode === 'dark' ? 'dark' : 'light',
+  };
+}
+
+const cleanCardStyle = v => v === 'site' ? 'site' : 'dark-green';
+
 function getReminderConfig(db) {
   const c = db.settings.teacherReminder || {};
   return {
@@ -1965,8 +1975,10 @@ function getReminderConfig(db) {
     times:         Array.isArray(c.times)      ? c.times      : ['16:00'],
     days:          Array.isArray(c.days)       ? c.days       : [0,1,2,3,4,6],
     onlyIfMissing: c.onlyIfMissing !== false,
-    sendImage:     c.sendImage !== false,
     recipients:    Array.isArray(c.recipients) ? c.recipients : [],
+    image:         c.image !== false,
+    theme:         cleanTheme(c.theme),
+    cardStyle:     cleanCardStyle(c.cardStyle),
   };
 }
 
@@ -1978,156 +1990,115 @@ function arTeacherCount(n) {
   return `${n} ${r >= 3 && r <= 10 ? 'معلمين' : r >= 11 ? 'معلمًا' : 'معلم'}`;
 }
 
-// ── بطاقة الصورة (@napi-rs/canvas + خط Tajawal من حزمة npm) ──
-// الخط يأتي من حزمة @expo-google-fonts/tajawal (لا حاجة لرفع ملفات خطوط).
-// إن لم تتوفر الحزمة أو المكتبة يعمل التذكير بالنص فقط دون أي خطأ.
-let _canvasLib = null, _cardReady = false, _cardReason = '';
-try {
-  _canvasLib = require('@napi-rs/canvas');
-  const fontDir = path.dirname(require.resolve('@expo-google-fonts/tajawal/package.json'));
-  // تختلف بنية الحزمة بين الإصدارات (ملفات مباشرة أو داخل مجلدات) فنبحث في الشكلين
-  const findFont = (folder, file) =>
-    [path.join(fontDir, file), path.join(fontDir, folder, file)].find(p => fs.existsSync(p));
-  const files = [
-    ['400Regular',  'Tajawal_400Regular.ttf',  'TjR'],
-    ['700Bold',     'Tajawal_700Bold.ttf',     'TjB'],
-    ['800ExtraBold','Tajawal_800ExtraBold.ttf','TjX'],
-  ].map(([d, f, n]) => {
-    const p = findFont(d, f);
-    if (!p) throw new Error('ملف الخط غير موجود في الحزمة: ' + f);
-    return [p, n];
-  });
-  // نسخ المكتبة تختلف في قيمة الإرجاع (boolean / FontKey / undefined) فلا نعتمد عليها
-  files.forEach(([p, n]) => _canvasLib.GlobalFonts.registerFromPath(p, n));
-  const GF = _canvasLib.GlobalFonts;
-  _cardReady = typeof GF.has === 'function'
-    ? files.every(([, n]) => GF.has(n))
-    : (Array.isArray(GF.families) ? files.every(([, n]) => GF.families.some(f => f.family === n)) : true);
-  if (_cardReady) console.log('[tg-reminder] ✓ image card ready');
-  else { _cardReason = 'تعذّر تسجيل خطوط Tajawal'; console.warn('[tg-reminder] ' + _cardReason + ' — سيُرسَل التذكير نصاً فقط'); }
-} catch(e) {
-  _cardReason = 'الحزم غير مثبتة: ' + e.message.split('\n')[0];
-  console.warn('[tg-reminder] تعذّر تحميل الصورة — سيُرسَل التذكير نصاً فقط. السبب:', e.message.split('\n')[0]);
-  console.warn('[tg-reminder] للتثبيت: npm install @napi-rs/canvas @expo-google-fonts/tajawal');
-}
-
-function renderReminderCard({ title, dayName, hijri, total, missingNames, maxNames = 12 }) {
-  const W = 900, PAD = 44, present = total - missingNames.length;
-  const shown = missingNames.slice(0, maxNames), extra = missingNames.length - shown.length;
-  const rows = Math.ceil(shown.length / 2), ROW = 64;
-  const listH = shown.length ? 70 + rows * ROW + (extra ? 56 : 0) : 0;
-  const HEAD = 250, RING = 230, H = HEAD + RING + listH + 50;
-  const c = _canvasLib.createCanvas(W, H), ctx = c.getContext('2d');
-  const G1 = '#0f5a3c', G2 = '#1f8a5b', GOLD = '#d9b45a', RED = '#d64545', INK = '#1d2b25', MUTE = '#6b7c74';
-  const allOk = missingNames.length === 0;
-  const rr = (x, y, w, h, r) => { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); };
-  const fit = (text, font, maxW) => {
-    ctx.font = font;
-    if (ctx.measureText(text).width <= maxW) return text;
-    while (text.length > 1 && ctx.measureText(text + '…').width > maxW) text = text.slice(0, -1);
-    return text + '…';
-  };
-  ctx.direction = 'rtl';
-  // خلفية + ترويسة
-  ctx.fillStyle = '#eef3ef'; ctx.fillRect(0, 0, W, H);
-  const g = ctx.createLinearGradient(0, 0, W, HEAD); g.addColorStop(0, G1); g.addColorStop(1, G2);
-  ctx.fillStyle = g; ctx.fillRect(0, 0, W, HEAD);
-  ctx.strokeStyle = 'rgba(255,255,255,.07)'; ctx.lineWidth = 2;
-  for (let i = 0; i < 6; i++) { ctx.beginPath(); ctx.arc(80, 40, 70 + i * 46, 0, 7); ctx.stroke(); }
-  ctx.fillStyle = GOLD; ctx.fillRect(0, HEAD - 6, W, 6);
-  ctx.textAlign = 'right';
-  ctx.fillStyle = '#fff'; ctx.fillText(fit(title, '40px TjX', W - PAD * 2), W - PAD, 92);
-  ctx.font = '28px TjR'; ctx.fillStyle = 'rgba(255,255,255,.9)'; ctx.fillText('تذكير بتسجيل حضور المعلمين', W - PAD, 146);
-  ctx.font = '28px TjB'; ctx.fillStyle = GOLD; ctx.fillText(`${dayName}، ${hijri}`, W - PAD, 198);
-  // بطاقة الحلقة (نسبة الحضور)
-  const cy = HEAD + 30, ch = RING - 10;
-  rr(PAD, cy, W - PAD * 2, ch, 28); ctx.fillStyle = '#fff'; ctx.fill();
-  const rx = PAD + 150, ry = cy + ch / 2, R = 78, pct = total ? present / total : 0;
-  ctx.lineWidth = 22; ctx.lineCap = 'round';
-  ctx.strokeStyle = '#e3ebe6'; ctx.beginPath(); ctx.arc(rx, ry, R, 0, Math.PI * 2); ctx.stroke();
-  if (pct > 0) {
-    ctx.strokeStyle = allOk ? G2 : (pct < .5 ? RED : GOLD);
-    ctx.beginPath(); ctx.arc(rx, ry, R, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * pct); ctx.stroke();
-  }
-  ctx.textAlign = 'center'; ctx.fillStyle = INK; ctx.direction = 'ltr';
-  ctx.font = '46px TjX'; ctx.fillText(`${present}/${total}`, rx, ry + 10);
-  ctx.direction = 'rtl'; ctx.font = '20px TjR'; ctx.fillStyle = MUTE; ctx.fillText('حاضرون', rx, ry + 40);
-  ctx.textAlign = 'right';
-  const tx = W - PAD - 34;
-  ctx.fillStyle = allOk ? G2 : RED; ctx.font = '38px TjX';
-  ctx.fillText(allOk ? 'اكتمل الحضور' : `لم يُسجَّل ${missingNames.length}`, tx, ry - 8);
-  ctx.fillStyle = MUTE; ctx.font = '26px TjR';
-  ctx.fillText(allOk ? 'جزاكم الله خيرًا' : 'نأمل المبادرة إلى تسجيل الحضور', tx, ry + 34);
-  // قائمة الغائبين
-  if (shown.length) {
-    let y = cy + ch + 34;
-    ctx.fillStyle = INK; ctx.font = '30px TjB'; ctx.fillText('لم يسجّلوا بعد', W - PAD, y + 30); y += 52;
-    const colW = (W - PAD * 2 - 20) / 2;
-    shown.forEach((n, i) => {
-      const col = i % 2, row = Math.floor(i / 2);
-      const x = W - PAD - colW - col * (colW + 20), yy = y + row * ROW;
-      rr(x, yy, colW, ROW - 12, 16); ctx.fillStyle = '#fff'; ctx.fill();
-      ctx.fillStyle = RED; ctx.beginPath(); ctx.arc(x + colW - 26, yy + (ROW - 12) / 2, 7, 0, 7); ctx.fill();
-      ctx.fillStyle = INK; ctx.textAlign = 'right';
-      ctx.fillText(fit(n || 'بدون اسم', '26px TjR', colW - 70), x + colW - 46, yy + (ROW - 12) / 2 + 9);
-    });
-    if (extra) { ctx.fillStyle = MUTE; ctx.font = '26px TjB'; ctx.textAlign = 'right'; ctx.fillText(`وغيرهم (${extra})`, W - PAD, y + rows * ROW + 30); }
-  }
-  return c.toBuffer('image/png');
-}
-
-const TG_CARD_NAMES = 12;                                        // عدد الأسماء داخل الصورة
-const tgEsc = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+const tgEscape = v => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 function buildTeacherReminder(db, today) {
   const checkedIn = new Set(db.teacherLog.filter(l => l.date === today && l.checkIn).map(l => l.teacherId));
   const missing   = db.teachers.filter(t => !checkedIn.has(t.id));
-  const names     = missing.map(t => t.name || 'بدون اسم');
-  const total     = db.teachers.length;
-  const dayName   = dayNameAr(today + 'T12:00:00');
-  const hijri     = formatHijri(today);
+  const info = {
+    date:    `${dayNameAr(today + 'T12:00:00')}، ${formatHijri(today)}`,
+    names:   missing.map(t => t.name || 'بدون اسم'),
+    missing: missing.length,
+    total:   db.teachers.length,
+  };
+  return { ...info, button: missing.length ? checkinButton() : null };
+}
 
-  const head = [
-    '📖 <b>حلقات مجمع الخير</b>',
-    '🔔 تذكير بتسجيل حضور العاملين بمجمع الخير',
-    `📅 ${tgEsc(dayName)}، ${tgEsc(hijri)}`,
-  ];
-  const quote = (list, more) => {
-    const body = list.map(n => '• ' + tgEsc(n)).join('\n') + (more > 0 ? `\n… و${more} آخرين` : '');
-    return `<blockquote${list.length > 8 ? ' expandable' : ''}>${body}</blockquote>`;
+// نص الرسالة بصيغتين: منسّقة (HTML) وعادية احتياطية — تُختصر الأسماء إن تجاوزت حد Telegram
+function composeReminder(msg, { limit = TG_TEXT_MAX, prefix = '' } = {}) {
+  const build = shown => {
+    const plain = [], html = [];
+    const add = (p, h = tgEscape(p)) => { plain.push(p); html.push(h); };
+    add(`📖 ${TG_TITLE}.`, `<b>📖 ${TG_TITLE}.</b>`);
+    add(`🔔 ${TG_SUBTITLE}.`);
+    add(`📅 ${msg.date}.`, `📅 <i>${tgEscape(msg.date)}.</i>`);
+
+    if (!msg.total) {
+      add('لا يوجد معلمون مسجَّلون في النظام بعد.');
+    } else if (!msg.missing) {
+      add(`✅ تم تسجيل حضور جميع المعلمين (${msg.total}).`, `✅ <b>تم تسجيل حضور جميع المعلمين (${msg.total}).</b>`);
+    } else {
+      const count = arTeacherCount(msg.missing);
+      add(`🚨 نود التنبيه إلى أنه لم يُسجَّل حضور ${count} من أصل ${msg.total}.`,
+          `🚨 نود التنبيه إلى أنه لم يُسجَّل حضور <b>${count}</b> من أصل <b>${msg.total}</b>.`);
+      const list = msg.names.slice(0, shown).map(n => `• ${n}`);
+      if (msg.missing > shown) list.push(`… و${msg.missing - shown} آخرين`);
+      // اقتباس قابل للطي: يظهر مختصراً ويتوسّع بالضغط
+      add(list.join('\n'), `<blockquote expandable>${tgEscape(list.join('\n'))}</blockquote>`);
+      add(`🌹 ${TG_CLOSING}.`);
+    }
+    const head = prefix ? prefix + '\n\n' : '';
+    return { text: head + plain.join('\n'), html: tgEscape(head) + html.join('\n') };
   };
 
-  let summary, closing = '';
-  if (!total)              summary = 'لا يوجد معلمون مسجَّلون في النظام بعد.';
-  else if (!missing.length) summary = `✅ تم تسجيل حضور جميع المعلمين (<b>${total}</b>).`;
-  else {
-    summary = `🚨 لم يُسجَّل حضور <b>${arTeacherCount(missing.length)}</b> من أصل <b>${total}</b>`;
-    closing = '🌹 نأمل المبادرة إلى تسجيل الحضور.';
-  }
+  let shown = Math.min(msg.names.length, TG_MAX_NAMES);
+  let out = build(shown);
+  while (out.text.length > limit && shown > 0) out = build(--shown);
+  return out;
+}
 
-  // رسالة نصية كاملة (الوضع الاحتياطي أو عند إيقاف الصورة)
-  const text = [...head, '', summary];
-  if (missing.length) {
-    text.push(quote(names.slice(0, TG_MAX_NAMES), names.length - TG_MAX_NAMES), '', closing);
-  }
+// ── صورة التذكير ─────────────────────────────────────────
+const _logoCache = new Map();
 
-  // تعليق الصورة (حد Telegram ‏1024 حرفاً): الصورة تعرض أول أسماء، والباقي في اقتباس قابل للطي
-  const cap = [...head, '', summary];
-  const rest = names.slice(TG_CARD_NAMES);
-  if (rest.length) {
-    const keep = []; let len = 0;
-    for (const n of rest) { if (len + n.length + 4 > 600) break; keep.push(n); len += n.length + 4; }
-    cap.push('<b>بقية الأسماء:</b>', quote(keep, rest.length - keep.length));
-  }
-  if (missing.length) cap.push('', closing);
+function downloadImage(url, redirects = 3) {
+  return new Promise((resolve, reject) => {
+    const request = https.get(url, response => {
+      const { statusCode, headers } = response;
+      if (statusCode >= 300 && statusCode < 400 && headers.location && redirects > 0) {
+        response.resume();
+        return resolve(downloadImage(new URL(headers.location, url).href, redirects - 1));
+      }
+      if (statusCode !== 200) { response.resume(); return reject(new Error('HTTP ' + statusCode)); }
+      const chunks = []; let size = 0;
+      response.on('data', c => {
+        size += c.length;
+        if (size > 5 * 1024 * 1024) return request.destroy(new Error('الشعار أكبر من 5 ميجابايت'));
+        chunks.push(c);
+      });
+      response.on('end', () => resolve(Buffer.concat(chunks)));
+      response.on('error', reject);
+    });
+    request.setTimeout(8000, () => request.destroy(new Error('انتهت مهلة تحميل الشعار')));
+    request.on('error', reject);
+  });
+}
 
-  return {
-    text: text.join('\n'),
-    caption: cap.join('\n'),
-    card: { title: 'حلقات مجمع الخير', dayName, hijri, total, missingNames: names, maxNames: TG_CARD_NAMES },
-    button: missing.length ? checkinButton() : null,
-    missing: missing.length, total,
-  };
+async function loadLogo(url) {
+  if (_logoCache.has(url)) return _logoCache.get(url);
+  const buf = /^https:\/\//i.test(url)
+    ? await downloadImage(url)
+    : await fs.promises.readFile(path.join(UPLOADS_DIR, path.basename(url)));   // شعارات محلية قديمة
+  _logoCache.set(url, buf);
+  return buf;
+}
+
+// لا ترمي خطأً أبداً: إن تعذّرت الصورة تُرسَل الرسالة النصية بدلاً منها
+async function buildReminderImage(db, cfg, msg) {
+  if (!cfg.image) return { png: null, warning: null };
+  try {
+    const { renderReminderCard } = require('./reminder-card');
+    const metas = (db.settings.logos || []).filter(l => l?.url).slice(0, 4);
+    const loaded = await Promise.all(metas.map(l => loadLogo(l.url).catch(e => {
+      console.warn('[tg-reminder] logo:', e.message); return null;
+    })));
+    const logos = loaded.filter(Boolean);
+    const look = cfg.cardStyle === 'site' ? cfg.theme : { accent: 'emerald', mode: 'dark' };
+    const { png, badLogos } = await renderReminderCard({
+      title: TG_TITLE, subtitle: TG_SUBTITLE, closing: TG_CLOSING,
+      date: msg.date, names: msg.names.slice(0, TG_MAX_NAMES), missing: msg.missing, total: msg.total,
+      accent: look.accent, dark: look.mode === 'dark', logos,
+    });
+    const failed = metas.length - logos.length + badLogos;
+    return { png, warning: failed ? `تعذّر تحميل ${failed} من الشعارات` : null };
+  } catch (e) {
+    console.error('[tg-reminder] image:', e.message);
+    return {
+      png: null,
+      warning: e.code === 'MODULE_NOT_FOUND'
+        ? 'أُرسلت بدون صورة: ملف reminder-card.js أو مكتبات الصورة غير مثبَّتة'
+        : 'أُرسلت بدون صورة: ' + e.message,
+    };
+  }
 }
 
 // زر أسفل الرسالة يفتح صفحة حضور المعلمين
@@ -2139,45 +2110,45 @@ function checkinButton() {
   return { text: '📋 تسجيل الحضور', url: `${base}/?page=checkin` };
 }
 
-// إن رفض Telegram رابط الزر (مثل localhost) نرسل بدونه بدل ضياع التذكير
-const TG_URL_ERR = /url.*invalid|invalid.*url|wrong http url/i;
-async function sendWithButtonFallback(send, button) {
-  let res = await send(button ? { inline_keyboard: [[button]] } : null);
-  if (!res.ok && button && TG_URL_ERR.test(res.description || '')) {
-    console.warn('[tg-reminder] button URL rejected:', button.url);
-    res = await send(null);
-  }
-  return res;
-}
-
 // يرسل نفس الرسالة لكل مستلم على حدة — فشل أحدهم لا يمنع البقية
-// msg: ناتج buildTeacherReminder — opts.image: إرسال البطاقة كصورة (مع رجوع تلقائي للنص عند أي فشل)
-async function sendToAdmins(botToken, recipients, msg, opts = {}) {
-  const prefix = opts.prefix || '';
-  let png = null;
-  if (opts.image && _cardReady && msg.card) {
-    try { png = renderReminderCard(msg.card); }
-    catch(e) { _cardReason = 'فشل رسم الصورة: ' + e.message; console.warn('[tg-reminder] card render failed, sending text:', e.message); }
-  }
-  let fileId = null;   // بعد أول رفع نعيد استخدام الصورة بدل رفعها لكل مستلم
+async function sendToAdmins(botToken, recipients, msg, { png = null, prefix = '' } = {}) {
+  const caption = composeReminder(msg, { limit: TG_CAPTION_MAX, prefix });
+  const full    = composeReminder(msg, { prefix });
+  let fileId = null;   // بعد أول رفع يُعاد استخدام نفس الصورة دون رفعها مجدداً
+
+  // إن رفض Telegram رابط الزر (مثل localhost) نرسل الرسالة بدونه بدل ضياع التذكير
+  const withButton = async send => {
+    let res = await send(msg.button ? { reply_markup: { inline_keyboard: [[msg.button]] } } : {});
+    if (!res.ok && msg.button && /url.*invalid|invalid.*url|wrong http url/i.test(res.description || '')) {
+      console.warn('[tg-reminder] button URL rejected:', msg.button.url);
+      res = await send({});
+    }
+    return res;
+  };
+
   const results = [];
   for (const r of recipients) {
-    let res = null, photoError = null;
+    let res = null;
     if (png) {
-      res = await sendWithButtonFallback(
-        m => telegramSendPhoto(botToken, r.chatId, fileId || png, prefix + msg.caption, m), msg.button);
-      if (res.ok) fileId = fileId || res.result?.photo?.slice(-1)[0]?.file_id || null;
-      else { photoError = res.description || 'فشل إرسال الصورة'; console.warn('[tg-reminder] photo failed, falling back to text:', photoError); }
+      res = await withButton(extra => {
+        const fields = { chat_id: r.chatId, caption: caption.html, parse_mode: 'HTML', ...extra };
+        return fileId
+          ? telegramApi(botToken, 'sendPhoto', { ...fields, photo: fileId })
+          : telegramUpload(botToken, 'sendPhoto', fields, 'photo', png);
+      });
+      if (res.ok) fileId = res.result?.photo?.slice(-1)[0]?.file_id || fileId;
     }
-    if (!res || !res.ok) {
-      res = await sendWithButtonFallback(m => telegramApi(botToken, 'sendMessage', {
-        chat_id: r.chatId, text: prefix + msg.text, parse_mode: 'HTML', disable_web_page_preview: true,
-        ...(m ? { reply_markup: m } : {}),
-      }), msg.button);
+    // رسالة نصية: إن كانت الصورة معطّلة، أو رفضها Telegram (مثل مجموعة تمنع الصور)
+    const photoRejected = res && !res.ok && res.error_code === 400 && !/chat not found/i.test(res.description || '');
+    if (!res || photoRejected) {
+      if (photoRejected) console.warn('[tg-reminder] photo rejected:', res.description);
+      res = await withButton(extra => telegramApi(botToken, 'sendMessage', { chat_id: r.chatId, text: full.html, parse_mode: 'HTML', ...extra }));
+      if (!res.ok && /can't parse entities/i.test(res.description || '')) {
+        res = await withButton(extra => telegramApi(botToken, 'sendMessage', { chat_id: r.chatId, text: full.text, ...extra }));
+      }
     }
     results.push({
       name: r.name, chatId: r.chatId, ok: !!res.ok,
-      via: png && !photoError && res.ok ? 'photo' : 'text', photoError,
       error: res.ok ? null : tgErrorText(res),
       // أخطاء 4xx (عدا 429) دائمة — لا فائدة من إعادة المحاولة
       retry: !res.ok && !(res.error_code >= 400 && res.error_code < 500 && res.error_code !== 429),
@@ -2226,7 +2197,8 @@ async function teacherReminderTick() {
 
     const delivered = state.delivered[slot] || [];
     const pending   = recipients.filter(r => !delivered.includes(r.chatId));
-    const results   = await sendToAdmins(botToken, pending, msg, { image: cfg.sendImage });
+    const { png }   = pending.length ? await buildReminderImage(db, cfg, msg) : { png: null };
+    const results   = await sendToAdmins(botToken, pending, msg, { png });
 
     results.filter(r => !r.retry).forEach(r => delivered.push(r.chatId));
     state.delivered[slot] = delivered;
@@ -2262,7 +2234,6 @@ app.get('/api/telegram/reminder', (_, res) => {
   res.json({
     ...getReminderConfig(db),
     botToken: db.settings.telegramBotToken || '',
-    imageAvailable: _cardReady,
     timezone: _TZ,
     serverTime: nowTime(),
     lastRun: db.tgReminderState?.lastRun || null,
@@ -2270,7 +2241,7 @@ app.get('/api/telegram/reminder', (_, res) => {
 });
 
 app.put('/api/telegram/reminder', (req, res) => {
-  const { enabled, times, days, onlyIfMissing, sendImage, recipients, botToken } = req.body || {};
+  const { enabled, times, days, onlyIfMissing, recipients, botToken, image, theme, cardStyle } = req.body || {};
   const fail  = error => res.json({ ok:false, error });
   const token = String(botToken || '').trim();
 
@@ -2310,9 +2281,10 @@ app.put('/api/telegram/reminder', (req, res) => {
     if (token) d.settings.telegramBotToken = token;
     d.settings.teacherReminder = {
       enabled: !!enabled, times: cleanTimes, days: cleanDays,
-      onlyIfMissing: onlyIfMissing !== false,
-      sendImage: sendImage === undefined ? old.sendImage : !!sendImage,   // لا يتغير إن لم تُرسله الواجهة
-      recipients: clean,
+      onlyIfMissing: onlyIfMissing !== false, recipients: clean,
+      image: image === undefined ? old.image : !!image,
+      theme: theme === undefined ? old.theme : cleanTheme(theme),
+      cardStyle: cardStyle === undefined ? old.cardStyle : cleanCardStyle(cardStyle),
     };
     d.tgReminderState = state;
   });
@@ -2320,25 +2292,23 @@ app.put('/api/telegram/reminder', (req, res) => {
 });
 
 // إرسال تجريبي فوري — للمستلمين المحفوظين فقط
-app.post('/api/telegram/reminder/test', async (req, res) => {
+app.post('/api/telegram/reminder/test', async (_, res) => {
   const db = readDB();
-  const cfg = getReminderConfig(db);
+  const cfg        = getReminderConfig(db);
   const botToken   = db.settings.telegramBotToken;
   const recipients = cfg.recipients.filter(r => r.active !== false);
-  // body.image (اختياري) يتيح تجربة الوضع الحالي في الواجهة قبل الحفظ
-  const useImage = typeof req.body?.image === 'boolean' ? req.body.image : cfg.sendImage;
   if (!botToken)          return res.json({ ok:false, error:'أدخل Bot Token أولاً' });
   if (!recipients.length) return res.json({ ok:false, error:'أضف مديراً واحداً مفعّلاً على الأقل ثم احفظ' });
 
-  const msg     = buildTeacherReminder(db, nowDate());
-  const results = await sendToAdmins(botToken, recipients, msg, { image: useImage, prefix: '🧪 <b>رسالة تجريبية</b>\n\n' });
-  res.json({
-    ok:true,
-    imageRequested: useImage,
-    imageAvailable: _cardReady,
-    imageNote: useImage && !_cardReady ? ('الصورة غير متاحة على الخادم — ' + (_cardReason || 'سبب غير معروف')) : null,
-    results: results.map(({ name, chatId, ok, error, via, photoError }) => ({ name, chatId, ok, error, via, photoError })),
-  });
+  try {
+    const msg = buildTeacherReminder(db, nowDate());
+    const { png, warning } = await buildReminderImage(db, cfg, msg);
+    const results = await sendToAdmins(botToken, recipients, msg, { png, prefix: '🧪 رسالة تجريبية' });
+    res.json({ ok:true, warning, results: results.map(({ name, chatId, ok, error }) => ({ name, chatId, ok, error })) });
+  } catch (e) {
+    console.error('[tg-reminder] test:', e.message);
+    res.json({ ok:false, error: e.message });
+  }
 });
 
 // من راسل البوت مؤخراً؟ — لإضافة المدراء دون البحث عن Chat ID يدوياً
